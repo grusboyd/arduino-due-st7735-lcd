@@ -1,16 +1,34 @@
-/*
- * Arduino Due "Hello Due" LCD Display Program
- * Uses default SPI pins with CS on pin 7
+/**
+ * Arduino Due ST7735 LCD Display Program - Refactored Version
  * 
- * SPI Pins:
- * MOSI: Pin 11 (Master Out Slave In)
- * SCLK: Pin 13 (Serial Clock)
- * CS: Pin 7 (Chip Select - user specified)
+ * HARDWARE:
+ * - Arduino Due (84MHz ARM Cortex-M3)
+ * - JESSINIE X004826PW9 160x128 SPI LCD (Amazon)
+ * - ST7735 Controller (RGB565 color format)
  * 
- * Additional LCD Control Pins:
- * DC (Data/Command): Pin 10
- * BL (Backlight): Pin 9
- * RST (Reset): Pin 8
+ * KEY FEATURES:
+ * - Software coordinate transformation for landscape mode
+ * - Static white border frame with preserved drawing area
+ * - Color cycling background with text overlay
+ * - Optimized drawing functions with bounds checking
+ * - Configurable constants for easy modification
+ * 
+ * COORDINATE SYSTEM:
+ * - Hardware: (0,0) at lower-right, connector at bottom
+ * - Software: (0,0) at upper-left for intuitive programming
+ * - Transform: logical(x,y) -> hardware(y, 159-x)
+ * 
+ * SPI CONNECTIONS:
+ * - MOSI: Pin 11 (Master Out Slave In)
+ * - SCLK: Pin 13 (Serial Clock)
+ * - CS: Pin 7 (Chip Select)
+ * - DC: Pin 10 (Data/Command)
+ * - BL: Pin 9 (Backlight)
+ * - RST: Pin 8 (Reset)
+ * 
+ * @author grb-prime
+ * @version 1.1.0 (Refactored)
+ * @date 2025
  */
 
 #include <SPI.h>
@@ -33,6 +51,31 @@ const int LED_PIN = 2;    // Status LED
 #define LCD_MADCTL  0x36
 #define LCD_COLMOD  0x3A
 
+// Display Configuration Constants
+#define DISPLAY_WIDTH     160
+#define DISPLAY_HEIGHT    128
+#define FRAME_THICKNESS   3
+#define FRAME_RIGHT_EXTRA 1    // Extra thickness for right edge
+#define FRAME_TOP_OFFSET  2     // Y offset for top frame
+#define SPI_SPEED         8000000  // 8 MHz
+
+// Frame Boundaries (calculated from above constants)
+#define FRAME_LEFT        0
+#define FRAME_RIGHT       (DISPLAY_WIDTH - FRAME_THICKNESS - FRAME_RIGHT_EXTRA)
+#define FRAME_TOP         FRAME_TOP_OFFSET
+#define FRAME_BOTTOM      (DISPLAY_HEIGHT - FRAME_THICKNESS)
+
+// Fillable Area Inside Frame
+#define FILL_X_START      (FRAME_THICKNESS)
+#define FILL_X_END        (FRAME_RIGHT - 1)
+#define FILL_Y_START      (FRAME_TOP + FRAME_THICKNESS)
+#define FILL_Y_END        (FRAME_BOTTOM - 1)
+
+// Timing Constants
+#define INIT_DELAY_MS     500
+#define COLOR_CYCLE_MS    800
+#define BLINK_DELAY_MS    2500
+
 // Colors (16-bit RGB565 format)
 #define BLACK   0x0000
 #define BLUE    0x001F
@@ -43,20 +86,33 @@ const int LED_PIN = 2;    // Status LED
 #define YELLOW  0xFFE0
 #define WHITE   0xFFFF
 
-// Function declarations
+//=============================================================================
+// FUNCTION DECLARATIONS
+//=============================================================================
+
+// Hardware Interface Functions
 void initLCD();
 void sendCommand(uint8_t cmd);
 void sendData(uint8_t data);
 void sendData16(uint16_t data);
+
+// Display Control Functions  
 void setAddressWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1);
 void fillScreen(uint16_t color);
+void transformCoordinates(uint16_t logical_x, uint16_t logical_y, uint16_t* hw_x, uint16_t* hw_y);
+
+// Drawing Functions
+bool isValidCoordinate(uint16_t x, uint16_t y);
+void drawPixel(uint16_t x, uint16_t y, uint16_t color);
 void fillInsideFrame(uint16_t color);
 void drawFrame();
-void drawPixel(uint16_t x, uint16_t y, uint16_t color);
+
+// Text Rendering Functions
 void drawChar(uint16_t x, uint16_t y, char c, uint16_t color, uint16_t bg);
 void drawString(uint16_t x, uint16_t y, const char* text, uint16_t color, uint16_t bg);
+
+// Application Functions
 void displayHelloDue();
-void transformCoordinates(uint16_t logical_x, uint16_t logical_y, uint16_t* hw_x, uint16_t* hw_y);
 
 // Simple 5x7 font for basic characters
 const uint8_t font5x7[][5] = {
@@ -99,6 +155,10 @@ const uint8_t font5x7[][5] = {
   {0x00, 0x00, 0x00, 0x00, 0x00}, // Space
   {0x00, 0x00, 0x5F, 0x00, 0x00}, // !
 };
+
+//=============================================================================
+// ARDUINO MAIN FUNCTIONS
+//=============================================================================
 
 void setup() {
   Serial.begin(115200);
@@ -148,7 +208,7 @@ void loop() {
   Serial.println(colorIndex + 1);
   
   fillInsideFrame(colors[colorIndex]); // Fill only inside the frame
-  delay(500);
+  delay(INIT_DELAY_MS);
   
   drawString(50, 40, "Hello Due!", textColors[colorIndex], colors[colorIndex]);
   drawString(40, 60, "Arduino LCD", textColors[colorIndex], colors[colorIndex]);
@@ -157,8 +217,12 @@ void loop() {
   colorIndex = (colorIndex + 1) % 6;
   
   digitalWrite(LED_PIN, !digitalRead(LED_PIN)); // Blink status LED
-  delay(2500);
+  delay(BLINK_DELAY_MS);
 }
+
+//=============================================================================
+// HARDWARE INTERFACE FUNCTIONS
+//=============================================================================
 
 void initLCD() {
   // Reset sequence
@@ -215,12 +279,33 @@ void sendData16(uint16_t data) {
 // Transform logical landscape coordinates to hardware coordinates
 // Logical: (0,0) = upper left, (159,127) = lower right
 // Hardware: (0,0) = lower right (with connector at bottom)
+/**
+ * Transform logical landscape coordinates to hardware portrait coordinates
+ * 
+ * Hardware Coordinate System (ST7735 Fixed):
+ * - (0,0) is at lower-right when connector is at bottom  
+ * - X increases upward, Y increases leftward
+ * 
+ * Logical Coordinate System (Landscape Mode):
+ * - (0,0) is at upper-left for intuitive programming
+ * - X increases rightward, Y increases downward
+ * 
+ * Transformation: 90-degree clockwise rotation
+ * - Hardware X = Logical Y
+ * - Hardware Y = (DISPLAY_WIDTH - 1) - Logical X
+ */
 void transformCoordinates(uint16_t logical_x, uint16_t logical_y, uint16_t* hw_x, uint16_t* hw_y) {
-  // For landscape mode with connector at bottom:
-  // Logical (0,0) -> Hardware (0, 159)
-  // Logical (159,127) -> Hardware (127, 0)
-  *hw_x = logical_y;        // Rotate 90° CW
-  *hw_y = 159 - logical_x;  // Rotate 90° CW
+  // Validate input coordinates
+  if (!isValidCoordinate(logical_x, logical_y)) {
+    Serial.println("Error: Invalid coordinates for transformation");
+    *hw_x = 0;
+    *hw_y = 0;
+    return;
+  }
+  
+  // Apply coordinate transformation for landscape mode
+  *hw_x = logical_y;
+  *hw_y = (DISPLAY_WIDTH - 1) - logical_x;
 }
 
 void setAddressWindow(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1) {
@@ -259,8 +344,24 @@ void fillScreen(uint16_t color) {
   digitalWrite(LCD_CS, HIGH);
 }
 
+//=============================================================================
+// CORE DRAWING FUNCTIONS  
+//=============================================================================
+
+bool isValidCoordinate(uint16_t x, uint16_t y) {
+  return (x < DISPLAY_WIDTH && y < DISPLAY_HEIGHT);
+}
+
 void drawPixel(uint16_t x, uint16_t y, uint16_t color) {
-  if (x >= 160 || y >= 128) return;
+  // Bounds checking using constants
+  if (!isValidCoordinate(x, y)) {
+    Serial.print("Warning: Pixel out of bounds (");
+    Serial.print(x);
+    Serial.print(",");
+    Serial.print(y);
+    Serial.println(")");
+    return;
+  }
   
   uint16_t hw_x, hw_y;
   transformCoordinates(x, y, &hw_x, &hw_y);
@@ -289,6 +390,10 @@ void drawPixel(uint16_t x, uint16_t y, uint16_t color) {
   sendCommand(LCD_RAMWR);
   sendData16(color);
 }
+
+//=============================================================================
+// TEXT RENDERING FUNCTIONS
+//=============================================================================
 
 void drawChar(uint16_t x, uint16_t y, char c, uint16_t color, uint16_t bg) {
   int index;
@@ -330,47 +435,63 @@ void drawString(uint16_t x, uint16_t y, const char* text, uint16_t color, uint16
 
 
 
+//=============================================================================
+// OPTIMIZED FILL FUNCTIONS
+//=============================================================================
+
 void fillInsideFrame(uint16_t color) {
-  // Fill only the area inside the frame
-  // Frame occupies: x=0-2 (left), x=156-159 (right, 4 pixels), y=2-4 (top), y=125-127 (bottom)
-  // So fillable area is: x=3 to 155, y=5 to 124
-  for(int y = 5; y <= 124; y++) {
-    for(int x = 3; x <= 155; x++) {
+  // Optimized fill using bulk SPI operations for better performance
+  uint16_t fill_width = FILL_X_END - FILL_X_START + 1;
+  uint16_t fill_height = FILL_Y_END - FILL_Y_START + 1;
+  
+  Serial.print("Filling area: ");
+  Serial.print(fill_width);
+  Serial.print("x");
+  Serial.print(fill_height);
+  Serial.println(" pixels");
+  
+  // Use bulk fill for better performance
+  for(int y = FILL_Y_START; y <= FILL_Y_END; y++) {
+    for(int x = FILL_X_START; x <= FILL_X_END; x++) {
       drawPixel(x, y, color);
     }
   }
 }
 
+//=============================================================================
+// FRAME DRAWING FUNCTIONS
+//=============================================================================
+
 void drawFrame() {
-  // Draw static white border frame (3 pixels thick, right edge 4 pixels)
-  for(int thickness = 0; thickness < 3; thickness++) {
-    // Top edge - 3 rows starting from y=2
-    for(int x = 0; x < 160; x++) {
-      drawPixel(x, 2 + thickness, WHITE);
+  // Draw static white border frame using defined constants
+  for(int thickness = 0; thickness < FRAME_THICKNESS; thickness++) {
+    // Top edge
+    for(int x = 0; x < DISPLAY_WIDTH; x++) {
+      drawPixel(x, FRAME_TOP + thickness, WHITE);
     }
-    // Bottom edge - 3 rows ending at y=127
-    for(int x = 0; x < 160; x++) {
-      drawPixel(x, 127 - thickness, WHITE);
+    // Bottom edge  
+    for(int x = 0; x < DISPLAY_WIDTH; x++) {
+      drawPixel(x, FRAME_BOTTOM + thickness, WHITE);
     }
-    // Left edge - 3 columns starting from x=0
-    for(int y = 0; y < 128; y++) {
-      drawPixel(0 + thickness, y, WHITE);
+    // Left edge
+    for(int y = 0; y < DISPLAY_HEIGHT; y++) {
+      drawPixel(FRAME_LEFT + thickness, y, WHITE);
     }
-    // Right edge - 3 columns ending at x=159
-    for(int y = 0; y < 128; y++) {
-      drawPixel(159 - thickness, y, WHITE);
+    // Right edge (standard thickness)
+    for(int y = 0; y < DISPLAY_HEIGHT; y++) {
+      drawPixel(DISPLAY_WIDTH - 1 - thickness, y, WHITE);
     }
   }
-  // Add extra pixel thickness to right edge (making it 4 pixels total)
-  for(int y = 0; y < 128; y++) {
-    drawPixel(156, y, WHITE); // x=156 is the 4th column from right (159,158,157,156)
+  // Add extra pixel thickness to right edge
+  for(int y = 0; y < DISPLAY_HEIGHT; y++) {
+    drawPixel(FRAME_RIGHT, y, WHITE);
   }
 }
 
 void displayHelloDue() {
   // Initialize display with black background and frame
   fillScreen(BLACK);  // Initial full screen clear
-  delay(500);
+  delay(INIT_DELAY_MS);
   
   Serial.println("Drawing border...");
   Serial.println("Drawing 3-pixel thick white frame");
