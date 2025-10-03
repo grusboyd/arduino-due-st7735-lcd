@@ -242,7 +242,7 @@ void initLCD() {
   sendData(0x05);          // 16-bit color
   
   sendCommand(LCD_MADCTL);  // Memory access control
-  sendData(0x08);          // RGB order (rotation handled in software)
+  sendData(0x08);          // BGR order (bit 3=1, rotation handled in software)
   
   // Simple 160x128 landscape coordinates: (0,0) to (159,127)
   // No special addressing needed
